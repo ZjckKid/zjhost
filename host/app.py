@@ -72,6 +72,9 @@ PER_PAGE_ADMIN = 15
 LOGIN_CODE_LENGTH = 6
 LOGIN_CODE_TTL = 600  # seconds
 
+# Public base URL used in robots.txt / sitemap.xml
+SITE_URL = os.getenv("SITE_URL", "").rstrip("/")
+
 # Ensure required folders exist 
 os.makedirs(app.config['FILES_FOLDER'], exist_ok=True)
 os.makedirs(app.config['SKINS_FOLDER'], exist_ok=True)
@@ -909,14 +912,50 @@ def generate_qr(filename):
 
 # ROUTES: SEO (robots.txt, sitemap.xml)
 
+def get_site_url():
+    """Public base URL without a trailing slash (SITE_URL or current host)."""
+    if SITE_URL:
+        return SITE_URL
+    scheme = request.headers.get('X-Forwarded-Proto', request.scheme)
+    host = request.headers.get('X-Forwarded-Host', request.host)
+    return f"{scheme}://{host}".rstrip('/')
+
+
+def get_newest_mtime(paths=(), folder=None):
+    """Newest mtime among the given files and, optionally, a folder's files."""
+    newest = None
+
+    for path in paths:
+        try:
+            if os.path.exists(path):
+                mtime = os.path.getmtime(path)
+                newest = mtime if newest is None else max(newest, mtime)
+        except OSError:
+            continue
+
+    if folder:
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_file() and not entry.name.startswith('.'):
+                            mtime = entry.stat().st_mtime
+                            newest = mtime if newest is None else max(newest, mtime)
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    return newest
+
+
 @app.route('/robots.txt')
 def robots_txt():
-    robots_content = """
+    robots_content = f"""
 User-agent: *
 
 Allow: /
 
-Allow: /skinbot
 Allow: /skinbot/login
 
 Allow: /preview/
@@ -937,44 +976,68 @@ Disallow: /download/
 
 Disallow: /*?
 
-Sitemap: https://host.zjck.eu/sitemap.xml"""
+Sitemap: {get_site_url()}/sitemap.xml"""
 
     return Response(robots_content, mimetype='text/plain')
 
 
 @app.route('/sitemap.xml')
 def sitemap_xml():
-    # Generated dynamically so <lastmod> is always today's date
-    today = datetime.now().strftime('%Y-%m-%d')
+    base = get_site_url()
+    host_dir = os.path.dirname(os.path.abspath(__file__))
+    templates = os.path.join(host_dir, 'templates')
 
-    sitemap_content = f"""<?xml version="1.0" encoding="UTF-8"?>
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
-        xmlns:xhtml="http://www.w3.org/1999/xhtml">
-  
-  <url>
-    <loc>https://host.zjck.eu/</loc>
-    <lastmod>{today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>1.0</priority>
-  </url>
-  
-  <url>
-    <loc>https://host.zjck.eu/skinbot</loc>
-    <lastmod>{today}</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.8</priority>
-  </url>
-  
-  <url>
-    <loc>https://host.zjck.eu/skinbot/login</loc>
-    <lastmod>{today}</lastmod>
-    <changefreq>monthly</changefreq>
-    <priority>0.6</priority>
-  </url>
+    pages = [
+        {
+            'loc': f'{base}/',
+            'lastmod': get_newest_mtime(
+                [os.path.join(templates, 'index.html')],
+                folder=app.config['FILES_FOLDER'],
+            ),
+            'changefreq': 'daily',
+            'priority': '1.0',
+        },
+        {
+            'loc': f'{base}/skinbot/login',
+            'lastmod': get_newest_mtime([os.path.join(templates, 'skinbot_login.html')]),
+            'changefreq': 'monthly',
+            'priority': '0.6',
+        },
+    ]
 
-</urlset>"""
+    for name, info in sorted(module_loader.loaded_modules.items()):
+        if info.get('visibility') != 'public':
+            continue
 
-    return Response(sitemap_content, mimetype='application/xml')
+        module_dir = os.path.join(host_dir, 'modules', name)
+        pages.append({
+            'loc': f"{base}{info['url_prefix']}",
+            'lastmod': get_newest_mtime([
+                os.path.join(module_dir, 'module.py'),
+                os.path.join(module_dir, 'config.json'),
+            ]),
+            'changefreq': 'monthly',
+            'priority': '0.5',
+        })
+
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    ]
+
+    for page in pages:
+        lines.append('  <url>')
+        lines.append(f"    <loc>{page['loc']}</loc>")
+        if page['lastmod']:
+            lastmod = datetime.fromtimestamp(page['lastmod']).strftime('%Y-%m-%d')
+            lines.append(f'    <lastmod>{lastmod}</lastmod>')
+        lines.append(f"    <changefreq>{page['changefreq']}</changefreq>")
+        lines.append(f"    <priority>{page['priority']}</priority>")
+        lines.append('  </url>')
+
+    lines.append('</urlset>')
+
+    return Response('\n'.join(lines) + '\n', mimetype='application/xml')
 
 
 # ROUTES: ADMIN AUTH (TELEGRAM)
