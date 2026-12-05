@@ -249,6 +249,12 @@ def log_download(filename, file_type='regular', user_ip=None):
     except Exception as e:
         app.logger.error(f"Error logging download: {str(e)}")
 
+def load_public_downloads():
+    return {
+        name: data
+        for name, data in load_json(DOWNLOADS_LOG).items()
+        if data.get('type') != 'private'
+    }
 
 # HELPERS: FORMATTING & FILE TYPE DETECTION
 
@@ -520,7 +526,7 @@ def get_file_info(filename, folder='files'):
             except Exception:
                 line_count = 0
 
-        downloads_log = load_json(DOWNLOADS_LOG)
+        downloads_log = load_public_downloads()
 
         return {
             'original_name': decoded_name,
@@ -790,7 +796,7 @@ def get_dashboard_stats():
                 pass
 
         # Downloads: total and top 5
-        downloads_log = load_json(DOWNLOADS_LOG)
+        downloads_log = load_public_downloads()
         stats['total_downloads'] = sum(data.get('count', 0) for data in downloads_log.values())
 
         top_files = sorted(downloads_log.items(), key=lambda x: x[1].get('count', 0), reverse=True)[:5]
@@ -903,7 +909,7 @@ def download_file(filename):
         preview = request.args.get('preview')
         as_attachment = preview is None
 
-        if not preview:
+        if preview is None:
             log_download(decoded_name, 'regular', request.remote_addr)
 
         response = send_from_directory(
@@ -1447,7 +1453,7 @@ def admin_stats():
     stats = get_dashboard_stats()
 
     # Top 10 most downloaded files
-    downloads_log = load_json(DOWNLOADS_LOG)
+    downloads_log = load_public_downloads()
     top_downloads = sorted(
         [(name, data.get('count', 0)) for name, data in downloads_log.items()],
         key=lambda x: x[1],
@@ -1612,21 +1618,29 @@ def access_private_file(file_id):
     """Serve a private file if the correct password is passed as ?p=..."""
     try:
         private_files = load_json(PRIVATE_FILES_DB)
-
-        if file_id not in private_files:
+        file_data = private_files.get(file_id)
+        if file_data is None:
             return render_template('404.html'), 404
 
-        file_data = private_files[file_id]
-        password_param = request.args.get('p', '')
+        raw_password = request.args.get('p', '')
+        password_param, _, extra = raw_password.partition('?')
+        preview = 'preview' in request.args or extra.split('=', 1)[0] == 'preview'
 
-        if password_param and password_param == file_data['password']:
-            file_path = os.path.join(app.config['PRIVATE_FILES_FOLDER'], file_data['stored_name'])
-            if os.path.exists(file_path):
-                log_download(file_data['original_name'], 'private', request.remote_addr)
-                return send_file(file_path, as_attachment=True, download_name=file_data['original_name'])
+        if not password_param or not secrets.compare_digest(password_param, file_data['password']):
+            return render_template('404.html'), 404
 
-        # Wrong/missing password and missing file both look like a 404
-        return render_template('404.html'), 404
+        file_path = os.path.join(app.config['PRIVATE_FILES_FOLDER'], file_data['stored_name'])
+        if not os.path.exists(file_path):
+            return render_template('404.html'), 404
+
+        if not preview:
+            log_download(f"private:{file_id}", 'private', request.remote_addr)
+
+        return send_file(
+            file_path,
+            as_attachment=not preview,
+            download_name=file_data['original_name']
+        )
     except Exception as e:
         app.logger.error(f"Private file access error: {str(e)}")
         return render_template('404.html'), 404

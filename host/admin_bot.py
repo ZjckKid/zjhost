@@ -1,11 +1,17 @@
-import telebot
-import json
-import random
-import string
-import time
 import os
+import secrets
+import string
+import sys
+import time
+import traceback
 
+import requests
+import telebot
 from dotenv import load_dotenv
+
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+from app import load_json, update_json
+
 load_dotenv()
 
 # Bot helper
@@ -16,15 +22,14 @@ def get_bot_username(token):
     try:
         response = requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=10)
         response.raise_for_status()
-        data = response.json()
-        return data.get('result', {}).get('username')
+        return response.json().get('result', {}).get('username')
     except Exception as e:
         print(f"Failed to resolve bot username from token: {e}")
         return None
 
 # Конфігурація бота
 BOT_TOKEN = os.getenv("ADMIN_TELEGRAM_TOKEN")
-ADMIN_ID = os.getenv("ADMIN_TELEGRAM_ID")
+ADMIN_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "0"))
 BOT_USERNAME = get_bot_username(BOT_TOKEN)
 
 bot = telebot.TeleBot(BOT_TOKEN)
@@ -35,21 +40,10 @@ ADMIN_CODES_DB = "bot_data/admin_codes.json"
 # Створюємо папку якщо не існує
 os.makedirs("bot_data", exist_ok=True)
 
-def load_json(filepath):
-    """Завантажує JSON файл"""
-    if os.path.exists(filepath):
-        with open(filepath, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    return {}
-
-def save_json(filepath, data):
-    """Зберігає дані в JSON файл"""
-    with open(filepath, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-
 def generate_code():
     """Генерує унікальний 6-значний код"""
-    return ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
+    alphabet = string.ascii_uppercase + string.digits
+    return ''.join(secrets.choice(alphabet) for _ in range(6))
 
 @bot.message_handler(commands=['start', 'help'])
 def send_welcome(message):
@@ -77,30 +71,30 @@ def cancel_code(message):
     if message.from_user.id != ADMIN_ID:
         return
     
+    def pop_latest(codes):
+        now = time.time()
+        active = [
+            (code, data) for code, data in codes.items()
+            if not data.get('used', False) and now - data.get('timestamp', 0) < 600
+        ]
+        if not active:
+            return None
+        latest = max(active, key=lambda item: item[1].get('timestamp', 0))[0]
+        del codes[latest]
+        return latest
+
     try:
-        codes = load_json(ADMIN_CODES_DB)
-        
-        # Знаходимо останній активний код
-        active_codes = [(code, data) for code, data in codes.items() 
-                       if not data.get('used', False) and 
-                       time.time() - data.get('timestamp', 0) < 600]
-        
-        if not active_codes:
+        latest_code = update_json(ADMIN_CODES_DB, pop_latest)
+
+        if latest_code is None:
             bot.reply_to(message, "❌ Немає активних кодів для скасування.", parse_mode="HTML")
             return
-        
-        # Сортуємо по часу створення
-        active_codes.sort(key=lambda x: x[1]['timestamp'], reverse=True)
-        latest_code = active_codes[0][0]
-        
-        # Видаляємо код
-        del codes[latest_code]
-        save_json(ADMIN_CODES_DB, codes)
-        
-        bot.reply_to(message, 
-                    f"✅ Код <code>{latest_code}</code> успішно скасовано!",
-                    parse_mode="HTML")
-        
+
+        bot.reply_to(
+            message,
+            f"✅ Код <code>{latest_code}</code> успішно скасовано!",
+            parse_mode="HTML"
+        )
     except Exception as e:
         bot.reply_to(message, f"❌ Помилка: {str(e)}", parse_mode="HTML")
 
@@ -172,28 +166,27 @@ def clear_expired(message):
     """Очищення прострочених кодів"""
     if message.from_user.id != ADMIN_ID:
         return
-    
+
+    def purge(codes):
+        now = time.time()
+        keep = {
+            code: data for code, data in codes.items()
+            if not data.get('used', False) and now - data.get('timestamp', 0) < 600
+        }
+        removed = len(codes) - len(keep)
+        codes.clear()
+        codes.update(keep)
+        return removed, len(keep)
+
     try:
-        codes = load_json(ADMIN_CODES_DB)
-        
-        # Видаляємо прострочені та використані коди
-        new_codes = {}
-        removed = 0
-        
-        for code, data in codes.items():
-            # Залишаємо тільки активні невикористані коди
-            if not data.get('used', False) and time.time() - data.get('timestamp', 0) < 600:
-                new_codes[code] = data
-            else:
-                removed += 1
-        
-        save_json(ADMIN_CODES_DB, new_codes)
-        
-        bot.reply_to(message, 
-                    f"🗑️ Очищено {removed} прострочених/використаних кодів.\n"
-                    f"📦 Залишилось {len(new_codes)} активних кодів.",
-                    parse_mode="HTML")
-        
+        removed, left = update_json(ADMIN_CODES_DB, purge)
+
+        bot.reply_to(
+            message,
+            f"🗑️ Очищено {removed} прострочених/використаних кодів.\n"
+            f"📦 Залишилось {left} активних кодів.",
+            parse_mode="HTML"
+        )
     except Exception as e:
         bot.reply_to(message, f"❌ Помилка: {str(e)}", parse_mode="HTML")
 
@@ -202,34 +195,34 @@ def send_admin_code(user_id):
     try:
         if user_id != ADMIN_ID:
             return None
-        
-        # Генеруємо код
-        code = generate_code()
-        codes = load_json(ADMIN_CODES_DB)
-        
-        # Зберігаємо код
-        codes[code] = {
-            'timestamp': time.time(),
-            'used': False,
-            'type': 'admin'
-        }
-        save_json(ADMIN_CODES_DB, codes)
-        
-        # Відправляємо код
+
+        def add(codes):
+            new_code = generate_code()
+            while new_code in codes:
+                new_code = generate_code()
+            codes[new_code] = {
+                'timestamp': time.time(),
+                'used': False,
+                'type': 'admin'
+            }
+            return new_code
+
+        code = update_json(ADMIN_CODES_DB, add)
+
         message = (
             f"🔐 <b>Код для входу в адмін-панель:</b>\n\n"
             f"<code>{code}</code>\n\n"
             f"⏱ Код дійсний протягом 10 хвилин.\n"
             f"❌ Скасувати: /cancel"
         )
-        
+
         bot.send_message(ADMIN_ID, message, parse_mode="HTML")
         return code
-        
-    except Exception as e:
-        print(f"Error sending admin code: {str(e)}")
-        return None
 
+    except Exception:
+        traceback.print_exc()
+        return None
+    
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
     """Обробка всіх інших повідомлень"""
