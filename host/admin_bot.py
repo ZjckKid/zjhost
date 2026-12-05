@@ -10,7 +10,7 @@ import telebot
 from dotenv import load_dotenv
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from app import load_json, update_json
+from json_manager import load_json, update_json
 
 load_dotenv()
 
@@ -20,7 +20,7 @@ def get_bot_username(token):
     if not token:
         return None
     try:
-        response = requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=10)
+        response = requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=10, proxies={"http": None, "https": None, "all": None})
         response.raise_for_status()
         return response.json().get('result', {}).get('username')
     except Exception as e:

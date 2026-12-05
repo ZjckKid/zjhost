@@ -1,0 +1,362 @@
+{% extends "base.html" %}
+
+{% block page_title %}SkinBot{% endblock %}
+
+{% block extra_styles %}
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script>
+    (function () {
+        var tg = window.Telegram && window.Telegram.WebApp;
+        if (tg && tg.initData) {
+            document.documentElement.setAttribute('data-theme', tg.colorScheme === 'light' ? 'light' : 'dark');
+        }
+    })();
+</script>
+<style>
+    .top-app-bar, .cursor-fx { display: none; }
+    body { -webkit-tap-highlight-color: transparent; }
+    .container { padding: 12px 12px calc(96px + env(safe-area-inset-bottom, 0px)); }
+    .snackbar { bottom: calc(88px + env(safe-area-inset-bottom, 0px)); }
+
+    .tg-profile { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+    .tg-profile[hidden] { display: none; }
+    .tg-avatar {
+        position: relative; width: 46px; height: 46px; flex: none; border-radius: 50%; overflow: hidden;
+        display: grid; place-items: center; font-weight: 700; font-size: 1.125rem;
+        background: var(--brand-gradient); color: var(--md-sys-color-on-primary);
+    }
+    [data-theme="dark"] .tg-avatar { color: #0D1442; }
+    .tg-avatar img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    .tg-profile-info { flex: 1; min-width: 0; }
+    .tg-profile-name { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tg-profile-sub { font-size: 0.8125rem; color: var(--md-sys-color-on-surface-variant); }
+
+    .tg-loading { display: flex; justify-content: center; padding: 64px 0; color: var(--md-sys-color-primary); }
+    .tg-loading .material-symbols-rounded { font-size: 40px; animation: spin 1s linear infinite; }
+
+    .tg-list { display: flex; flex-direction: column; gap: 12px; }
+    .tg-skin { display: flex; gap: 12px; padding: 12px; animation: fadeInUp 0.4s var(--ease-emphasized) both; }
+    .tg-skin-preview {
+        width: 104px; flex: none; padding: 6px; border-radius: var(--shape-md);
+        display: flex; align-items: center; justify-content: center;
+        background-color: var(--md-sys-color-surface-container-lowest);
+        background-image: radial-gradient(color-mix(in srgb, var(--md-sys-color-on-surface) 10%, transparent) 1px, transparent 1px);
+        background-size: 12px 12px;
+    }
+    .tg-skin-preview img { width: 100%; height: 132px; object-fit: contain; }
+    .tg-skin-body { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: space-between; gap: 12px; }
+    .tg-skin-name {
+        font-size: 0.875rem; font-weight: 600; word-break: break-all;
+        display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .tg-skin-date {
+        display: flex; align-items: center; gap: 4px; margin-top: 4px;
+        font-size: 0.75rem; color: var(--md-sys-color-on-surface-variant);
+    }
+    .tg-skin-date .material-symbols-rounded { font-size: 14px; }
+    .tg-actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+    .action-danger { background: var(--md-sys-color-error-container); color: var(--md-sys-color-on-error-container); }
+
+    .tg-bar {
+        position: fixed; left: 0; right: 0; bottom: 0; z-index: 60;
+        padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+        background: color-mix(in srgb, var(--md-sys-color-surface-container-lowest) 88%, transparent);
+        backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+        border-top: 1px solid var(--md-sys-color-outline-variant);
+    }
+    .tg-bar .m3-btn { width: 100%; height: 50px; font-size: 1rem; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div id="tgApp" data-bot-link="{{ skinbot_link or '' }}" data-bot-name="{{ skinbot_display or '' }}">
+    <div class="tg-profile" id="tgProfile" hidden></div>
+    <div id="tgState">
+        <div class="tg-loading"><span class="material-symbols-rounded">progress_activity</span></div>
+    </div>
+    <div class="tg-list" id="tgList"></div>
+</div>
+
+<div class="tg-bar" id="tgBar" hidden>
+    <button type="button" class="m3-btn m3-btn-filled" id="uploadBtn">
+        <span class="material-symbols-rounded">upload</span>
+        <span>Завантажити скін</span>
+    </button>
+</div>
+<input type="file" id="fileInput" accept="image/png" hidden>
+
+<div class="qr-scrim" id="uploadScrim">
+    <div class="qr-dialog">
+        <div class="qr-dialog-head"><h3>Завантаження скіна</h3></div>
+        <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+        <p id="progressText" style="margin-top:12px;text-align:center;font-size:0.875rem;color:var(--md-sys-color-on-surface-variant);"></p>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+{% raw %}
+(function () {
+    const tg = window.Telegram && window.Telegram.WebApp;
+    const initData = tg ? tg.initData : '';
+    const root = document.getElementById('tgApp');
+    const botLink = root.dataset.botLink;
+    const botName = root.dataset.botName;
+    const profileEl = document.getElementById('tgProfile');
+    const stateEl = document.getElementById('tgState');
+    const listEl = document.getElementById('tgList');
+    const bar = document.getElementById('tgBar');
+    const fileInput = document.getElementById('fileInput');
+    const scrim = document.getElementById('uploadScrim');
+    const fill = document.getElementById('progressFill');
+    const progressText = document.getElementById('progressText');
+    const MAX_SIZE = 2 * 1024 * 1024;
+    let skins = [];
+
+    function esc(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, function (c) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+        });
+    }
+
+    function haptic(kind) {
+        if (!tg || !tg.HapticFeedback) return;
+        if (kind === 'tap') tg.HapticFeedback.impactOccurred('light');
+        else tg.HapticFeedback.notificationOccurred(kind);
+    }
+
+    function request(path, options) {
+        options = options || {};
+        options.headers = Object.assign({ Authorization: 'tma ' + initData }, options.headers);
+        return fetch(path, options).then(function (response) {
+            return response.json().catch(function () { return {}; }).then(function (data) {
+                if (!response.ok || !data.success) {
+                    const error = new Error(data.message || 'Помилка запиту');
+                    error.status = response.status;
+                    throw error;
+                }
+                return data;
+            });
+        });
+    }
+
+    function setupTelegram() {
+        if (!tg) return;
+        tg.ready();
+        tg.expand();
+        try { tg.disableVerticalSwipes(); } catch (e) {}
+
+        function sync() {
+            document.documentElement.setAttribute('data-theme', tg.colorScheme === 'light' ? 'light' : 'dark');
+            const color = getComputedStyle(document.documentElement).getPropertyValue('--md-sys-color-background').trim();
+            try { tg.setHeaderColor(color); tg.setBackgroundColor(color); } catch (e) {}
+        }
+        sync();
+        tg.onEvent('themeChanged', sync);
+    }
+
+    function showState(icon, title, text, action) {
+        stateEl.innerHTML =
+            '<div class="empty-state-wrap"><div class="empty-state-card">' +
+            '<div class="empty-state-icon"><span class="material-symbols-rounded">' + icon + '</span></div>' +
+            '<h3>' + esc(title) + '</h3><p>' + esc(text) + '</p>' + (action || '') +
+            '</div></div>';
+    }
+
+    function renderProfile(user) {
+        const name = [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || 'Користувач';
+        const photoUrl = user.photo_url ||
+            (user.username ? 'https://t.me/i/userpic/320/' + encodeURIComponent(user.username) + '.jpg' : '');
+        const photo = photoUrl ? '<img src="' + esc(photoUrl) + '" alt="" referrerpolicy="no-referrer">' : '';
+        profileEl.innerHTML =
+            '<div class="tg-avatar"><span>' + esc(name.charAt(0).toUpperCase()) + '</span>' + photo + '</div>' +
+            '<div class="tg-profile-info"><div class="tg-profile-name">' + esc(name) + '</div>' +
+            '<div class="tg-profile-sub">' + (user.username ? '@' + esc(user.username) : 'Telegram') + '</div></div>' +
+            '<span class="m3-chip"><span class="material-symbols-rounded" style="font-size:14px;">checkroom</span>' +
+            '<span id="skinCount">0</span></span>';
+        profileEl.hidden = false;
+    }
+
+    function actionButton(act, file, cls, icon, label) {
+        return '<button type="button" class="file-action-btn ' + cls + '" data-act="' + act +
+            '" data-file="' + file + '" aria-label="' + label + '"><span class="material-symbols-rounded">' +
+            icon + '</span></button>';
+    }
+
+    function skinCard(skin, index) {
+        const file = esc(skin.filename);
+        return '<div class="m3-card tg-skin" style="animation-delay:' + index * 40 + 'ms">' +
+            '<div class="tg-skin-preview"><img src="' + 'https://vzge.me/bust/256/' + skin.b64 + '" data-fallback="' + esc(skin.link) +
+            '" alt="" loading="lazy"></div>' +
+            '<div class="tg-skin-body"><div><div class="tg-skin-name">' + file + '</div>' +
+            '<div class="tg-skin-date"><span class="material-symbols-rounded">schedule</span>' + esc(skin.upload_date) + '</div></div>' +
+            '<div class="tg-actions">' +
+            actionButton('url', file, 'action-view', 'link', 'Копіювати посилання') +
+            actionButton('cmd', file, 'action-link', 'terminal', 'Копіювати команду') +
+            actionButton('share', file, 'action-download', 'share', 'Поділитися') +
+            actionButton('delete', file, 'action-danger', 'delete', 'Видалити') +
+            '</div></div></div>';
+    }
+
+    function render() {
+        document.getElementById('skinCount').textContent = skins.length;
+        stateEl.innerHTML = '';
+        if (!skins.length) {
+            showState('checkroom', 'Скінів поки немає', 'Завантажте PNG зі скіном, і він зʼявиться тут.');
+        }
+        listEl.innerHTML = skins.map(skinCard).join('');
+    }
+
+    function shareSkin(skin) {
+        const url = skin.link + '?preview';
+        const shareUrl = 'https://t.me/share/url?url=' + encodeURIComponent(url);
+        if (tg && tg.openTelegramLink) tg.openTelegramLink(shareUrl);
+        else if (navigator.share) navigator.share({ text: text, url: url }).catch(function () {});
+        else copyText(url, 'Посилання скопійовано!');
+    }
+
+    function removeSkin(skin) {
+        request('/skinbot/telegram/api/delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ filename: skin.filename })
+        }).then(function () {
+            skins = skins.filter(function (s) { return s.filename !== skin.filename; });
+            render();
+            haptic('success');
+            showToast('Скін видалено');
+        }).catch(function (error) {
+            haptic('error');
+            showToast(error.message, 'error');
+        });
+    }
+
+    function confirmDelete(skin) {
+        const run = function (ok) { if (ok) removeSkin(skin); };
+        if (tg && tg.showConfirm) tg.showConfirm('Видалити скін? Цю дію неможливо скасувати.', run);
+        else run(window.confirm('Видалити скін?'));
+    }
+
+    function upload(file) {
+        if (file.type !== 'image/png' && !/\.png$/i.test(file.name)) {
+            showToast('Потрібен PNG файл', 'error');
+            return;
+        }
+        if (file.size > MAX_SIZE) {
+            showToast('Файл завеликий (макс. 2 МБ)', 'error');
+            return;
+        }
+
+        const form = new FormData();
+        form.append('file', file);
+
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/skinbot/telegram/api/upload');
+        xhr.setRequestHeader('Authorization', 'tma ' + initData);
+
+        xhr.upload.onprogress = function (event) {
+            if (!event.lengthComputable) return;
+            const percent = Math.round(event.loaded / event.total * 100);
+            fill.style.width = percent + '%';
+            fill.classList.toggle('pulse', percent >= 100);
+            progressText.textContent = percent < 100 ? percent + '%' : 'Обробка скіна...';
+        };
+
+        xhr.onload = function () {
+            scrim.classList.remove('open');
+            let data = {};
+            try { data = JSON.parse(xhr.responseText); } catch (e) {}
+            if (xhr.status === 200 && data.success) {
+                skins.unshift(data.skin);
+                render();
+                haptic('success');
+                showToast('Скін завантажено!');
+            } else {
+                haptic('error');
+                showToast(data.message || 'Помилка завантаження', 'error');
+            }
+        };
+
+        xhr.onerror = function () {
+            scrim.classList.remove('open');
+            showToast("Помилка з'єднання", 'error');
+        };
+
+        fill.style.width = '0%';
+        progressText.textContent = '0%';
+        scrim.classList.add('open');
+        xhr.send(form);
+    }
+
+    listEl.addEventListener('click', function (event) {
+        const button = event.target.closest('[data-act]');
+        if (!button) return;
+        const skin = skins.find(function (s) { return s.filename === button.dataset.file; });
+        if (!skin) return;
+
+        haptic('tap');
+        const act = button.dataset.act;
+        if (act === 'url') copyText(skin.link, 'Посилання скопійовано!');
+        else if (act === 'cmd') copyText('/skin url "' + skin.link + '"', 'Команду /skin скопійовано!');
+        else if (act === 'share') shareSkin(skin);
+        else if (act === 'delete') confirmDelete(skin);
+    });
+
+    document.addEventListener('error', function (event) {
+        const img = event.target;
+        if (!(img instanceof HTMLImageElement)) return;
+        if (img.closest('.tg-avatar')) {
+            img.remove();
+            return;
+        }
+        if (img.dataset.fallback && !img.dataset.tried) {
+            img.dataset.tried = '1';
+            img.style.imageRendering = 'pixelated';
+            img.src = img.dataset.fallback;
+        }
+    }, true);
+
+    document.getElementById('uploadBtn').addEventListener('click', function () {
+        haptic('tap');
+        fileInput.click();
+    });
+
+    fileInput.addEventListener('change', function () {
+        const file = fileInput.files && fileInput.files[0];
+        fileInput.value = '';
+        if (file) upload(file);
+    });
+
+    function init() {
+        setupTelegram();
+
+        if (!initData) {
+            const action = botLink
+                ? '<a href="' + esc(botLink) + '" target="_blank" class="m3-btn m3-btn-filled">' +
+                  '<span class="material-symbols-rounded">send</span>' + esc(botName || 'Відкрити бота') + '</a>'
+                : '';
+            showState('send', 'Відкрийте через Telegram', 'Ця сторінка працює лише всередині Telegram Mini App.', action);
+            return;
+        }
+
+        request('/skinbot/telegram/api/skins').then(function (data) {
+            skins = data.skins;
+            renderProfile(data.user);
+            bar.hidden = false;
+            render();
+        }).catch(function (error) {
+            showState(
+                'error',
+                'Не вдалося завантажити',
+                error.status === 401 ? 'Перезапустіть Mini App з бота.' : error.message,
+                '<button type="button" class="m3-btn m3-btn-tonal" onclick="location.reload()">Спробувати знову</button>'
+            );
+        });
+    }
+
+    init();
+})();
+{% endraw %}
+</script>
+{% endblock %}

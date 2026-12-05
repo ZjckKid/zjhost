@@ -1,13 +1,17 @@
 import telebot
+from telebot import types
 from PIL import Image
 import requests
 from io import BytesIO
 import os
 import time
 import json
-import random
 import string
+import secrets
+import string
+import sys
 
+from host.json_manager import load_json, update_json
 from dotenv import load_dotenv
 load_dotenv('host/.env')
 
@@ -17,7 +21,7 @@ def get_bot_username(token):
     if not token:
         return None
     try:
-        response = requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=10)
+        response = requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=10, proxies={"http": None, "https": None, "all": None})
         response.raise_for_status()
         data = response.json()
         return data.get('result', {}).get('username')
@@ -33,6 +37,8 @@ bot = telebot.TeleBot(BOT_TOKEN)
 # Files for storing user data
 USERS_DB = "bot_data/users.json"
 CODES_DB = "bot_data/codes.json"
+
+MINIAPP_URL = os.getenv("SITE_URL") + "skinbot/telegram"
 
 # Create folders if they don't exist
 os.makedirs("bot_data", exist_ok=True)
@@ -52,30 +58,26 @@ def save_json(filepath, data):
 
 def generate_code():
     """Generates unique 6-character code"""
-    return ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
+    alphabet = string.ascii_uppercase + string.digits
+    return ''.join(secrets.choice(alphabet) for _ in range(6))
 
 def get_user_skins(user_id):
     """Gets list of users skins"""
     users = load_json(USERS_DB)
-    user_id_str = str(user_id)
-    if user_id_str in users:
-        return users[user_id_str].get('skins', [])
-    return []
+    return users.get(str(user_id), {}).get('skins', [])
 
 def add_user_skin(user_id, skin_data):
     """Adds skin to users profile"""
-    users = load_json(USERS_DB)
     user_id_str = str(user_id)
 
-    if user_id_str not in users:
-        users[user_id_str] = {
-            'telegram_id': user_id,
-            'username': None,
-            'skins': []
-        }
+    def add(users):
+        user = users.setdefault(
+            user_id_str,
+            {'telegram_id': user_id, 'username': None, 'skins': []}
+        )
+        user.setdefault('skins', []).append(skin_data)
 
-    users[user_id_str]['skins'].append(skin_data)
-    save_json(USERS_DB, users)
+    update_json(USERS_DB, add)
 
 # Start & Error & Success messages
 WELCOME_MESSAGE_EN = (
@@ -216,20 +218,32 @@ def connect_command(message):
     """Generates code for website login"""
     try:
         user_id = message.from_user.id
-        username = message.from_user.username or "Unknown"
+        username = ' '.join(
+            part for part in (message.from_user.first_name, message.from_user.last_name) if part
+        )
 
         # Generate code
-        code = generate_code()
-        codes = load_json(CODES_DB)
+        def add_code(codes):
+            new_code = generate_code()
+            while new_code in codes:
+                new_code = generate_code()
+            codes[new_code] = {
+                'telegram_id': user_id,
+                'username': username,
+                'timestamp': time.time(),
+                'used': False
+            }
+            return new_code
 
-        # Save code with 10 minute expiration
-        codes[code] = {
-            'telegram_id': user_id,
-            'username': username,
-            'timestamp': time.time(),
-            'used': False
-        }
-        save_json(CODES_DB, codes)
+        code = update_json(CODES_DB, add_code)
+        def touch_user(users):
+            user = users.setdefault(
+                str(user_id),
+                {'telegram_id': user_id, 'username': username, 'skins': []}
+            )
+            user['name'] = username
+
+        update_json(USERS_DB, touch_user)
 
         # Update user information
         users = load_json(USERS_DB)
@@ -347,7 +361,7 @@ def handle_document(message):
             processing_msg = bot.reply_to(message, "⏳ Обробляю скін...", parse_mode="HTML")
 
             file_info = bot.get_file(message.document.file_id)
-            file = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_info.file_path}")
+            file = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_info.file_path}", proxies={"http": None, "https": None, "all": None})
 
             processed_image = process_skin(BytesIO(file.content))
             skin_link, filename = save_skin_file(processed_image, message.from_user.id)
@@ -388,7 +402,7 @@ def handle_document(message):
             processing_msg = bot.reply_to(message, "⏳ Обрабатываю скин...", parse_mode="HTML")
 
             file_info = bot.get_file(message.document.file_id)
-            file = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_info.file_path}")
+            file = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_info.file_path}", proxies={"http": None, "https": None, "all": None})
 
             processed_image = process_skin(BytesIO(file.content))
             skin_link, filename = save_skin_file(processed_image, message.from_user.id)
@@ -429,7 +443,7 @@ def handle_document(message):
             processing_msg = bot.reply_to(message, "⏳ Processing skin...", parse_mode="HTML")
 
             file_info = bot.get_file(message.document.file_id)
-            file = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_info.file_path}")
+            file = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_info.file_path}", proxies={"http": None, "https": None, "all": None})
 
             processed_image = process_skin(BytesIO(file.content))
             skin_link, filename = save_skin_file(processed_image, message.from_user.id)
@@ -545,6 +559,15 @@ if __name__ == "__main__":
     print("SKIN bot started")
     print(f"Download URL: https://host.zjck.eu/download/skin/")
 
+    try:
+        bot.set_chat_menu_button(menu_button=types.MenuButtonWebApp(
+            type='web_app',
+            text='Мої скіни',
+            web_app=types.WebAppInfo(url=MINIAPP_URL)
+        ))
+    except Exception as e:
+        print(f"Menu button error: {e}")
+        
     try:
         bot.infinity_polling()
     except KeyboardInterrupt:

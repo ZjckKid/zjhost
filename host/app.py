@@ -11,15 +11,15 @@ import string
 import sys
 import time
 import traceback
-import copy
-import tempfile
-import threading
-from contextlib import contextmanager
+import hashlib
+import hmac
+import base64
+from functools import lru_cache, wraps
 from collections import Counter
 from datetime import datetime, timedelta
 from functools import wraps
 from io import BytesIO
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qsl, quote, unquote, urlparse
 
 # Third-party
 import chardet
@@ -28,9 +28,10 @@ import qrcode
 import requests
 from dotenv import load_dotenv
 from flask import (
-    Flask, Response, abort, flash, jsonify, redirect, render_template,
+    Flask, Response, abort, flash, g, jsonify, redirect, render_template,
     request, send_file, send_from_directory, session, url_for,
 )
+from PIL import Image
 from pdf2image import convert_from_bytes
 from pygments import formatters, lexers
 from pygments.util import ClassNotFound
@@ -38,6 +39,7 @@ from werkzeug.utils import safe_join, secure_filename
 
 # Local
 from module_loader import ModuleLoader
+from json_manager import load_json, update_json, save_json, update_json
 
 
 # APP SETUP & CONFIGURATION
@@ -48,21 +50,6 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s'
 )
-
-try:
-    import fcntl
-    _WINDOWS = False
-except ImportError:
-    import msvcrt
-    _WINDOWS = True
-
-log = logging.getLogger("json_store")
-
-_registry_lock = threading.Lock()
-_thread_locks = {}
-_local = threading.local()
- 
-LOCK_TIMEOUT = 15.0
 
 app = Flask(__name__)
 app.secret_key = os.getenv("SECRET_KEY")
@@ -119,6 +106,7 @@ SKIN_TELEGRAM_TOKEN = os.getenv("SKIN_TELEGRAM_TOKEN")
 SKIN_BOT_USERNAME = resolve_telegram_bot_username(SKIN_TELEGRAM_TOKEN)
 SKIN_BOT_LINK = f"https://t.me/{SKIN_BOT_USERNAME}" if SKIN_BOT_USERNAME else None
 SKIN_BOT_DISPLAY = f"@{SKIN_BOT_USERNAME}" if SKIN_BOT_USERNAME else "Telegram bot"
+SKIN_UPLOAD_MAX_BYTES = 2 * 1024 * 1024
 
 # MIME types 
 mimetypes.init()
@@ -196,35 +184,6 @@ FILE_COLORS = {ext: color for color, exts in _COLOR_GROUPS.items() for ext in ex
 
 
 # HELPERS: STORAGE (JSON DB, DOWNLOAD LOG)
-
-def load_json(filepath, default=None):
-    """Load a JSON file, returning an empty dict if it does not exist."""
-
-    if default is None:
-        default = {}
- 
-    raw = _read_raw(filepath)
-    if raw is None:
-        return default
- 
-    value, clean = _parse(raw)
-    if clean:
-        return value
- 
-    return _repair(filepath, default)
-
-def save_json(filepath, data):
-    with _locked(filepath):
-        _write_atomic(filepath, data)
-
-def update_json(filepath, mutate, default=None):
-    with _locked(filepath):
-        data = load_json(filepath, default)
-        before = copy.deepcopy(data)
-        result = mutate(data)
-        if data != before:
-            _write_atomic(filepath, data)
-        return result
 
 def log_download(filename, file_type='regular', user_ip=None):
     """Record a download (count, timestamps, unique IPs) in the downloads log."""
@@ -324,142 +283,6 @@ def is_text_file(file_path):
         pass
     return False
 
-def _thread_lock(key):
-    with _registry_lock:
-        lock = _thread_locks.get(key)
-        if lock is None:
-            lock = _thread_locks[key] = threading.RLock()
-        return lock
- 
- 
-def _acquire(handle):
-    if not _WINDOWS:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        return
-    deadline = time.monotonic() + LOCK_TIMEOUT
-    while True:
-        try:
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            return
-        except OSError:
-            if time.monotonic() > deadline:
-                raise TimeoutError("Could not lock " + handle.name)
-            time.sleep(0.05)
- 
- 
-def _release(handle):
-    if not _WINDOWS:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        return
-    handle.seek(0)
-    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-
-@contextmanager
-def _locked(path):
-    key = os.path.abspath(path)
-    held = getattr(_local, "held", None)
-    if held is None:
-        held = _local.held = set()
- 
-    with _thread_lock(key):
-        if key in held:
-            yield
-            return
- 
-        handle = open(key + ".lock", "a+b")
-        try:
-            _acquire(handle)
-            held.add(key)
-            try:
-                yield
-            finally:
-                held.discard(key)
-                _release(handle)
-        finally:
-            handle.close()
-
-def _repair(path, default):
-    with _locked(path):
-        raw = _read_raw(path)
-        if raw is None:
-            return default
- 
-        value, clean = _parse(raw)
-        if clean:
-            return value
- 
-        backup = "%s.corrupt-%d" % (path, int(time.time()))
-        try:
-            shutil.copy2(path, backup)
-        except OSError:
-            pass
- 
-        recovered = value is not None
-        if not recovered:
-            value = default
- 
-        _write_atomic(path, value)
-        log.error(
-            "%s was corrupted (%s), backup saved to %s",
-            path,
-            "first valid JSON document kept" if recovered else "reset to empty",
-            backup,
-        )
-        return value
-
-def _parse(raw):
-    try:
-        return json.loads(raw), True
-    except ValueError:
-        pass
-    try:
-        value, _ = json.JSONDecoder().raw_decode(raw.lstrip())
-        return value, False
-    except ValueError:
-        return None, False
-
-def _read_raw(path):
-    for attempt in range(40):
-        try:
-            with open(path, "r", encoding="utf-8") as handle:
-                raw = handle.read()
-            return raw if raw.strip() else None
-        except FileNotFoundError:
-            return None
-        except PermissionError:
-            if attempt == 39:
-                raise
-            time.sleep(0.05)
-
-def _write_atomic(path, data):
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    fd, temp_path = tempfile.mkstemp(
-        dir=directory, prefix=os.path.basename(path) + ".", suffix=".tmp"
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=2)
-            handle.flush()
-            os.fsync(handle.fileno())
-        _replace(temp_path, path)
-    except BaseException:
-        try:
-            os.unlink(temp_path)
-        except OSError:
-            pass
-        raise
-
-def _replace(source, target):
-    for attempt in range(40):
-        try:
-            os.replace(source, target)
-            return
-        except PermissionError:
-            if attempt == 39:
-                raise
-            time.sleep(0.05)
 
 def detect_encoding(file_path):
     """Detect the file's text encoding, falling back to utf-8 / windows-1251 / latin1."""
@@ -685,7 +508,7 @@ def download_file_from_url(url, filename=None):
 
         # Request 
         try:
-            response = requests.get(url, headers=headers, stream=True, timeout=30)
+            response = requests.get(url, headers=headers, stream=True, timeout=30, proxies={"http": None, "https": None, "all": None})
             response.raise_for_status()
         except requests.Timeout:
             return False, "Час запиту вичерпано (30 секунд)"
@@ -748,10 +571,127 @@ def download_file_from_url(url, filename=None):
         app.logger.error(f"Error in download_file_from_url: {str(e)}")
         return False, f"Помилка: {str(e)}"
 
+# HELPERS: SKIN BOT
+
+@lru_cache(maxsize=512)
+def _skin_base64(path, mtime):
+    with open(path, 'rb') as f:
+        return base64.b64encode(f.read()).decode('ascii')
+
+VZGE_URL = "https://vzge.me/{mode}/{size}/{data}"
+
+def get_skin_render_url(filename, mode='bust', size=256):
+    path = safe_join(app.config['SKINS_FOLDER'], filename)
+    if not path or not os.path.isfile(path):
+        return None
+    data = _skin_base64(path, os.path.getmtime(path))
+    return VZGE_URL.format(mode=mode, size=size, data=data)
+
+def validate_telegram_init_data(init_data, max_age=86400):
+    if not init_data or not SKIN_TELEGRAM_TOKEN:
+        return None
+    try:
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        received_hash = pairs.pop('hash', None)
+        if not received_hash:
+            return None
+
+        check_string = '\n'.join(f"{key}={value}" for key, value in sorted(pairs.items()))
+        secret_key = hmac.new(b'WebAppData', SKIN_TELEGRAM_TOKEN.encode(), hashlib.sha256).digest()
+        calculated = hmac.new(secret_key, check_string.encode(), hashlib.sha256).hexdigest()
+
+        if not hmac.compare_digest(calculated, received_hash):
+            return None
+        if time.time() - int(pairs.get('auth_date', 0)) > max_age:
+            return None
+
+        user = json.loads(pairs.get('user', 'null'))
+        return user if isinstance(user, dict) and 'id' in user else None
+    except Exception:
+        return None
+
+
+def telegram_auth_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        header = request.headers.get('Authorization', '')
+        user = validate_telegram_init_data(header[4:] if header.startswith('tma ') else '')
+        if not user:
+            return jsonify({'success': False, 'message': 'Unauthorized'}), 401
+        g.tg_user = user
+        return f(*args, **kwargs)
+    return decorated_function
+
+
+def get_skin_b64(filename):
+    path = safe_join(app.config['SKINS_FOLDER'], filename)
+    if not path or not os.path.isfile(path):
+        return None
+    return _skin_base64(path, os.path.getmtime(path))
+
+
+def serialize_skin(skin):
+    filename = skin.get('filename', '')
+    b64 = get_skin_b64(filename) if filename else None
+    if not b64:
+        return None
+    return {
+        'filename': filename,
+        'link': get_site_url() + url_for('download_skin', filename=filename),
+        'b64': b64,
+        'upload_date': skin.get('upload_date', ''),
+    }
+
+
+def process_skin_image(raw):
+    image = Image.open(BytesIO(raw))
+    if image.format != 'PNG':
+        raise ValueError('Потрібен PNG файл')
+    if image.size[0] > 128 or image.size[1] > 128:
+        raise ValueError('Максимальна роздільність 128x128')
+    if image.size != (64, 64):
+        image = image.resize((64, 64), Image.Resampling.LANCZOS)
+
+    image = image.convert('RGBA')
+    pixels = image.load()
+    for y in range(64):
+        for x in range(64):
+            if pixels[x, y][:3] == (255, 255, 255):
+                pixels[x, y] = (255, 255, 255, 0)
+
+    output = BytesIO()
+    image.save(output, format='PNG', optimize=True)
+    return output.getvalue()
+
+
+def delete_user_skin(user_id, filename):
+    user_id_str = str(user_id)
+
+    def remove(users):
+        user = users.get(user_id_str)
+        if user is None:
+            return 'Користувач не знайдений'
+        skins = user.get('skins', [])
+        remaining = [s for s in skins if s.get('filename') != filename]
+        if len(remaining) == len(skins):
+            return 'Скін не знайдено'
+        user['skins'] = remaining
+        return None
+
+    error = update_json(USERS_DB, remove)
+    if error:
+        return error
+
+    path = safe_join(app.config['SKINS_FOLDER'], filename)
+    try:
+        if path and os.path.isfile(path):
+            os.remove(path)
+    except OSError as e:
+        app.logger.error(f"Error deleting file: {str(e)}")
+    return None
 
 
 # HELPERS: STATISTICS
-
 
 def get_disk_usage():
     """Return disk usage of the working directory (container-friendly), or None on failure."""
@@ -941,13 +881,19 @@ def download_skin(filename):
     try:
         decoded_name = unquote(filename)
         path = safe_join(app.config['SKINS_FOLDER'], decoded_name)
-        if not os.path.exists(path):
+        if not path or not os.path.exists(path):
             return render_template('404.html'), 404
 
         preview = request.args.get('preview')
+
+        if preview == '':
+            render_url = get_skin_render_url(decoded_name, 'full', 384)
+            if render_url:
+                return redirect(render_url)
+
         as_attachment = preview is None
 
-        if not preview:
+        if as_attachment:
             log_download(decoded_name, 'skin', request.remote_addr)
 
         return send_from_directory(app.config['SKINS_FOLDER'], filename, as_attachment=as_attachment)
@@ -1747,38 +1693,35 @@ def skinbot_dashboard():
             app.logger.error("No user_id in session")
             return redirect(url_for('skinbot_login'))
 
-        # Load the user's skins, creating the user record on first visit
-        users = load_json(USERS_DB)
         user_id_str = str(user_id)
-        skins = []
 
-        if user_id_str in users:
-            user_data = users[user_id_str]
-            if 'skins' in user_data and isinstance(user_data['skins'], list):
-                skins = user_data['skins']
-            else:
-                app.logger.warning(f"User {user_id_str} has no skins or invalid skins data")
-        else:
-            app.logger.info(f"Creating new user entry for {user_id_str}")
-            users[user_id_str] = {
-                'telegram_id': user_id,
-                'username': username,
-                'skins': []
-            }
-            save_json(USERS_DB, users)
+        def ensure_user(users):
+            if user_id_str not in users:
+                users[user_id_str] = {'telegram_id': user_id, 'username': username, 'skins': []}
+            return users[user_id_str]
 
-        app.logger.info(f"User {username} ({user_id}) has {len(skins)} skins")
+        user_data = update_json(USERS_DB, ensure_user)
+        skins = user_data['skins'] if isinstance(user_data.get('skins'), list) else []
 
         # Newest first, with a download link for skins that exist on disk
         skins.sort(key=lambda x: x.get('timestamp', 0), reverse=True)
         for skin in skins:
             filename = skin.get('filename', '')
             local_path = safe_join(app.config['SKINS_FOLDER'], filename)
-            if filename and os.path.isfile(local_path):
+            skin['preview'] = None
+            if filename and local_path and os.path.isfile(local_path):
                 skin['link'] = url_for('download_skin', filename=filename, _external=True)
+                skin['preview'] = get_skin_render_url(filename)
+
+        handle = '' if username == 'Unknown' else username
+        avatar_url = f"https://t.me/i/userpic/320/{quote(handle)}.jpg" if handle else None
 
         return render_template('skinbot_dashboard.html',
                                username=username,
+                               user_id=user_id,
+                               display_name=user_data.get('name') or handle or username,
+                               handle=handle,
+                               avatar_url=avatar_url,
                                skins=skins,
                                skinbot_link=SKIN_BOT_LINK,
                                skinbot_display=SKIN_BOT_DISPLAY)
@@ -1797,40 +1740,119 @@ def skinbot_dashboard():
 def skinbot_delete_skin():
     """Delete one of the current user's skins (record and file)."""
     try:
-        data = request.get_json()
+        data = request.get_json() or {}
         filename = data.get('filename')
 
         if not filename:
             return jsonify({'success': False, 'message': 'Не вказано файл'})
 
-        users = load_json(USERS_DB)
-        user_id_str = str(session.get('skinbot_user_id'))
-
-        if user_id_str not in users:
-            return jsonify({'success': False, 'message': 'Користувач не знайдений'})
-
-        skins = users[user_id_str].get('skins', [])
-        new_skins = [s for s in skins if s['filename'] != filename]
-
-        if len(new_skins) == len(skins):
-            return jsonify({'success': False, 'message': 'Скін не знайдено'})
-
-        users[user_id_str]['skins'] = new_skins
-        save_json(USERS_DB, users)
-
-        # Remove the file itself (failure is logged but not fatal)
-        try:
-            file_path = os.path.join(app.config['SKINS_FOLDER'], filename)
-            if os.path.exists(file_path):
-                os.remove(file_path)
-        except Exception as e:
-            app.logger.error(f"Error deleting file: {str(e)}")
-
+        error = delete_user_skin(session.get('skinbot_user_id'), filename)
+        if error:
+            return jsonify({'success': False, 'message': error})
         return jsonify({'success': True})
     except Exception as e:
         app.logger.error(f"Delete skin error: {str(e)}")
         return jsonify({'success': False, 'message': 'Помилка видалення'})
 
+@app.route('/skinbot/telegram')
+def skinbot_telegram():
+    """Telegram dashboard page for SkinBot."""
+    return render_template('skinbot_telegram.html',
+                           skinbot_link=SKIN_BOT_LINK,
+                           skinbot_display=SKIN_BOT_DISPLAY)
+
+
+@app.route('/skinbot/telegram/api/skins')
+@telegram_auth_required
+def telegram_skins():
+    """Return the current user's skins as JSON."""
+    user = g.tg_user
+    users = load_json(USERS_DB)
+    skins = users.get(str(user['id']), {}).get('skins', [])
+    skins = sorted(skins, key=lambda s: s.get('timestamp', 0), reverse=True)
+
+    name = ' '.join(part for part in (user.get('first_name'), user.get('last_name')) if part)
+
+    def sync_name(users):
+        record = users.get(str(user['id']))
+        if record is not None and record.get('name') != name:
+            record['name'] = name
+
+    update_json(USERS_DB, sync_name)
+
+    return jsonify({
+        'success': True,
+        'user': {
+            'first_name': user.get('first_name', ''),
+            'last_name': user.get('last_name', ''),
+            'username': user.get('username', ''),
+            'photo_url': user.get('photo_url', ''),
+        },
+        'skins': [item for item in (serialize_skin(s) for s in skins) if item],
+    })
+
+
+@app.route('/skinbot/telegram/api/upload', methods=['POST'])
+@telegram_auth_required
+def telegram_upload_skin():
+    """Upload a skin in Telegram SkinBot page"""
+    upload = request.files.get('file')
+    if not upload:
+        return jsonify({'success': False, 'message': 'Файл не вибрано'}), 400
+
+    raw = upload.read(SKIN_UPLOAD_MAX_BYTES + 1)
+    if len(raw) > SKIN_UPLOAD_MAX_BYTES:
+        return jsonify({'success': False, 'message': 'Файл завеликий (макс. 2 МБ)'}), 400
+
+    try:
+        processed = process_skin_image(raw)
+    except ValueError as e:
+        return jsonify({'success': False, 'message': str(e)}), 400
+    except Exception:
+        return jsonify({'success': False, 'message': 'Файл не є коректним PNG'}), 400
+
+    user = g.tg_user
+    user_id = user['id']
+    filename = get_unique_filename(
+        app.config['SKINS_FOLDER'],
+        f"skin_{user_id}_{int(time.time())}.png"
+    )
+
+    with open(os.path.join(app.config['SKINS_FOLDER'], filename), 'wb') as f:
+        f.write(processed)
+
+    skin = {
+        'filename': filename,
+        'link': get_site_url() + url_for('download_skin', filename=filename),
+        'upload_date': time.strftime('%Y-%m-%d %H:%M:%S'),
+        'timestamp': time.time()
+    }
+
+    def add(users):
+        record = users.setdefault(str(user_id), {
+            'telegram_id': user_id,
+            'username': user.get('username') or 'Unknown',
+            'skins': []
+        })
+        record.setdefault('skins', []).append(skin)
+
+    update_json(USERS_DB, add)
+    return jsonify({'success': True, 'skin': serialize_skin(skin)})
+
+
+@app.route('/skinbot/telegram/api/delete', methods=['POST'])
+@telegram_auth_required
+def telegram_delete_skin():
+    """Delete a skin in Telegram SkinBot page"""
+    data = request.get_json(silent=True) or {}
+    filename = data.get('filename')
+    if not filename:
+        return jsonify({'success': False, 'message': 'Не вказано файл'}), 400
+
+    error = delete_user_skin(g.tg_user['id'], filename)
+    if error:
+        return jsonify({'success': False, 'message': error}), 404
+    return jsonify({'success': True})
 
 @app.route('/skinbot/logout')
 def skinbot_logout():
